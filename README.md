@@ -32,6 +32,21 @@ Everything else is derived:
 
 Dependencies are not supported: the generated POM declares none.
 
+## Secrets and variables
+
+zcentral reads its credentials from environment variables. In GitHub Actions, store the values as repository secrets: in the GitHub repository of the project, open **Settings → Secrets and variables → Actions** and choose **New repository secret** ([documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-a-repository)).
+
+| Secret | Passed to | Value |
+|---|---|---|
+| `GPG_PRIVATE_KEY` | `gpg-private-key` of `actions/setup-java` | the private [signing key](https://central.sonatype.org/publish/requirements/gpg/), the output of `gpg --armor --export-secret-keys <key id>` |
+| `GPG_PASSPHRASE` | `GPG_PASSPHRASE` | passphrase of the signing key |
+| `CENTRAL_TOKEN_USERNAME` | `CENTRAL_USERNAME` | username of the generated [user token](https://central.sonatype.org/publish/generate-portal-token/), not the Portal login |
+| `CENTRAL_TOKEN_PASSWORD` | `CENTRAL_PASSWORD` | password of the same token |
+
+The names of the secrets are a convention, used by the workflow below. The names of the environment variables are fixed.
+
+`GITHUB_REPOSITORY` is a [default variable](https://docs.github.com/en/actions/reference/workflows-and-actions/variables): GitHub Actions sets it, a local run has to. `-bundle` requires only `GITHUB_REPOSITORY` and `GPG_PASSPHRASE`.
+
 ## Publish
 
 Run in the project directory, after zb:
