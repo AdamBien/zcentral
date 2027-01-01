@@ -40,8 +40,10 @@ zcentral reads its credentials from environment variables. In GitHub Actions, st
 |---|---|---|
 | `GPG_PRIVATE_KEY` | `gpg-private-key` of `actions/setup-java` | the private [signing key](https://central.sonatype.org/publish/requirements/gpg/), the output of `gpg --armor --export-secret-keys <key id>` |
 | `GPG_PASSPHRASE` | `GPG_PASSPHRASE` | passphrase of the signing key |
-| `CENTRAL_TOKEN_USERNAME` | `CENTRAL_USERNAME` | username of the generated [user token](https://central.sonatype.org/publish/generate-portal-token/), not the Portal login |
+| `CENTRAL_TOKEN_USERNAME` | `CENTRAL_USERNAME` | username of the [user token](https://central.sonatype.org/publish/generate-portal-token/), not the Portal login |
 | `CENTRAL_TOKEN_PASSWORD` | `CENTRAL_PASSWORD` | password of the same token |
+
+Generate the user token at [central.sonatype.com/usertoken](https://central.sonatype.com/usertoken). Copy both values at once, because the Portal shows them only once. When the token expires, publishing fails until both secrets are updated.
 
 The names of the secrets are a convention, used by the workflow below. The names of the environment variables are fixed.
 
@@ -94,7 +96,7 @@ com/airhacks/zs3/1.0.0/
   zs3-1.0.0-sources.jar  zs3-1.0.0-javadoc.jar
 ```
 
-Each of the four files comes with `.asc`, `.md5` and `.sha1`.
+Each of the four files comes with `.asc`, `.md5` and `.sha1`. The `LICENSE` from the project directory is part of every JAR: zb packages it into the main one, zcentral into the other two.
 
 ## Specifications
 
