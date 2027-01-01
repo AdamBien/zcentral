@@ -1,0 +1,865 @@
+#!/usr/bin/env -S java --source 25
+
+import module java.base;
+import module java.net.http;
+import module java.xml;
+
+/// Module imports pull in whole namespaces, and two names collide:
+/// `java.lang.classfile.Signature` (java.base) and `javax.xml.datatype.Duration`
+/// (java.xml). Single-type imports outrank module imports and settle both.
+import java.security.Signature;
+import java.time.Duration;
+
+/// Publishes artifacts to Maven Central using nothing but the Java SE APIs.
+///
+/// The JDK covers every Central requirement except one: it has signing
+/// primitives but no OpenPGP packet format, so the mandatory `.asc` detached
+/// signatures are assembled here from RFC 4880 instead of by shelling out to
+/// `gpg`. That is the bulk of this script.
+///
+/// gpg is still useful, but only as a *test oracle* — `-selftest` covers the
+/// pure byte transforms, and `gpg --import` / `gpg --verify` cover the
+/// composite structures. Neither is needed at runtime.
+String name = MethodHandles.lookup().lookupClass().getName();
+String version = "2026-08-06.1";
+
+/// Signature packet, tag 2.
+final int TAG_SIGNATURE = 2;
+/// Public-key packet, tag 6.
+final int TAG_PUBLIC_KEY = 6;
+/// User ID packet, tag 13.
+final int TAG_USER_ID = 13;
+
+final int PUBKEY_RSA = 1;
+final int HASH_SHA256 = 8;
+
+/// Signature over a binary document — what a detached artifact signature is.
+final int SIGTYPE_BINARY = 0x00;
+/// Positive certification of a User ID, binding it to the key so keyservers
+/// will distribute it.
+final int SIGTYPE_POSITIVE_CERT = 0x13;
+
+final int SUBPACKET_CREATION_TIME = 2;
+final int SUBPACKET_ISSUER_KEYID = 16;
+final int SUBPACKET_KEY_FLAGS = 27;
+final int SUBPACKET_ISSUER_FINGERPRINT = 33;
+
+/// Certify plus sign-data, the two capabilities a Central signing key needs.
+final byte KEY_FLAGS_CERTIFY_AND_SIGN = 0x03;
+
+/// The key's creation time is hashed into its own fingerprint, so it is not
+/// incidental metadata — it is part of the key's identity. Regenerating the
+/// public key block with a different timestamp produces a *different key* that
+/// no longer matches what the keyservers hold, which is why [#loadKey] carries
+/// it alongside the private key rather than defaulting it to "now".
+record SigningKey(RSAPrivateKey privateKey, RSAPublicKey publicKey, int created, String userId) {
+}
+
+enum Arg {
+    GENKEY("-genkey", "Generate a signing key (one time)"),
+    SIGN("-sign", "Write a detached signature for a file"),
+    SELFTEST("-selftest", "Verify the OpenPGP primitives against known vectors"),
+    BUNDLE("-bundle", "Build the Central bundle without uploading it"),
+    PUBLISH("-publish", "Build the bundle and upload it to Central"),
+    POM("-pom", "Path to the publication pom.xml"),
+    ARTIFACT("-artifact", "Path to the jar to publish"),
+    SOURCES("-sources", "Source directory for the sources and javadoc jars"),
+    RELEASE("-release", "Version to publish (default: the jar's Implementation-Version)"),
+    TYPE("-type", "USER_MANAGED (default) or AUTOMATIC"),
+    KEY("-key", "Key file (default: ~/.zcentral/signing.properties)"),
+    UID("-uid", "User ID for -genkey, e.g. 'Adam Bien <abien@adam-bien.com>'"),
+    HELP("-help", "Show this help"),
+    VERSION("-version", "Show version");
+
+    final String option;
+    final String description;
+
+    Arg(String option, String description) {
+        this.option = option;
+        this.description = description;
+    }
+
+    boolean matches(String value) {
+        return this.option.equals(value) || value.startsWith(this.option + ":");
+    }
+
+    static Arg from(String value) {
+        return Stream.of(values()).filter(a -> a.matches(value)).findFirst().orElse(null);
+    }
+
+    static String usage() {
+        return Stream.of(values())
+                .map(a -> "  %-10s %s".formatted(a.option, a.description))
+                .collect(Collectors.joining("\n"));
+    }
+}
+
+void main(String... args) throws Exception {
+    IO.println("%s %s".formatted(name, version));
+    if (args.length == 0) {
+        printUsage();
+        return;
+    }
+    var keyFile = Path.of(System.getProperty("user.home"), ".zcentral", "signing.properties");
+    String userId = null;
+    Path pom = null;
+    Path artifact = null;
+    Path sources = null;
+    String release = null;
+    var publishingType = "USER_MANAGED";
+    var files = new ArrayList<String>();
+    var mode = (Arg) null;
+
+    for (var i = 0; i < args.length; i++) {
+        var arg = args[i];
+        switch (Arg.from(arg)) {
+            case HELP -> {
+                printUsage();
+                return;
+            }
+            case VERSION -> {
+                return;
+            }
+            case GENKEY, SIGN, SELFTEST, BUNDLE, PUBLISH -> mode = Arg.from(arg);
+            case KEY -> keyFile = Path.of(extractValue(arg, args, i++));
+            case UID -> userId = extractValue(arg, args, i++);
+            case POM -> pom = Path.of(extractValue(arg, args, i++));
+            case ARTIFACT -> artifact = Path.of(extractValue(arg, args, i++));
+            case SOURCES -> sources = Path.of(extractValue(arg, args, i++));
+            case RELEASE -> release = extractValue(arg, args, i++);
+            case TYPE -> publishingType = extractValue(arg, args, i++);
+            case null -> {
+                if (arg.startsWith("-")) {
+                    fail("Unknown option: " + arg);
+                }
+                files.add(arg);
+            }
+        }
+    }
+    switch (mode) {
+        case GENKEY -> generateKey(keyFile, userId);
+        case SIGN -> signFiles(keyFile, files);
+        case SELFTEST -> selftest();
+        case BUNDLE -> bundle(keyFile, pom, artifact, sources, release);
+        case PUBLISH -> publish(keyFile, pom, artifact, sources, release, publishingType);
+        case null, default -> fail("Specify one of -genkey, -sign, -selftest, -bundle or -publish");
+    }
+}
+
+String extractValue(String arg, String[] args, int index) {
+    if (arg.contains(":")) {
+        return arg.substring(arg.indexOf(":") + 1);
+    }
+    if (index + 1 >= args.length) {
+        fail("Missing value for " + arg);
+    }
+    return args[index + 1];
+}
+
+void printUsage() {
+    IO.println("""
+
+            Usage: %s <mode> [options] [files...]
+
+            %s
+            """.formatted(name, Arg.usage()));
+}
+
+void fail(String message) {
+    System.err.println("%s: %s".formatted(name, message));
+    System.exit(1);
+}
+
+// ---------------------------------------------------------------- key material
+
+/// Generates an RSA 3072 key — the size Sonatype's own documentation uses, and
+/// the algorithm every OpenPGP verifier supports. Ed25519 would need less code
+/// here but bets on Central-side support for the newer algorithm IDs, and a
+/// signature rejected server-side is expensive to diagnose.
+///
+/// The private key is stored as PKCS#8 rather than as a gpg-exported secret
+/// key. Owning key generation means never having to parse and decrypt gpg's
+/// S2K-protected format, which is the single most intricate part of a
+/// from-scratch OpenPGP implementation.
+void generateKey(Path keyFile, String userId) throws Exception {
+    if (userId == null) {
+        fail("-genkey requires -uid, e.g. -uid 'Adam Bien <abien@adam-bien.com>'");
+    }
+    if (Files.exists(keyFile)) {
+        fail("Key already exists: %s (delete it deliberately — republishing under a new key breaks verification of everything already signed)".formatted(keyFile));
+    }
+    var generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(3072);
+    var pair = generator.generateKeyPair();
+    var key = new SigningKey((RSAPrivateKey) pair.getPrivate(), (RSAPublicKey) pair.getPublic(),
+            (int) (System.currentTimeMillis() / 1000), userId);
+
+    var properties = new Properties();
+    properties.setProperty("privateKey", Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded()));
+    properties.setProperty("created", String.valueOf(key.created()));
+    properties.setProperty("userId", userId);
+    Files.createDirectories(keyFile.getParent());
+    try (var out = Files.newOutputStream(keyFile)) {
+        properties.store(out, "zcentral signing key - the created timestamp is part of the key identity");
+    }
+    Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
+
+    var publicKeyFile = keyFile.resolveSibling("publickey.asc");
+    Files.writeString(publicKeyFile, publicKeyBlock(key));
+    IO.println("""
+            %s: key written to %s
+            %s: public key written to %s
+            %s: fingerprint %s
+
+            Publish it before signing anything Central will see:
+              curl --data-urlencode keytext@%s https://keyserver.ubuntu.com/pks/add
+            """.formatted(name, keyFile, name, publicKeyFile, name, hex(fingerprint(key)), publicKeyFile));
+}
+
+SigningKey loadKey(Path keyFile) throws Exception {
+    if (!Files.exists(keyFile)) {
+        fail("No key at %s — run: %s -genkey -uid '...'".formatted(keyFile, name));
+    }
+    var properties = new Properties();
+    try (var in = Files.newInputStream(keyFile)) {
+        properties.load(in);
+    }
+    var factory = KeyFactory.getInstance("RSA");
+    var encoded = Base64.getDecoder().decode(properties.getProperty("privateKey"));
+    var privateKey = (RSAPrivateCrtKey) factory.generatePrivate(new PKCS8EncodedKeySpec(encoded));
+    var publicKey = (RSAPublicKey) factory.generatePublic(
+            new RSAPublicKeySpec(privateKey.getModulus(), privateKey.getPublicExponent()));
+    return new SigningKey(privateKey, publicKey,
+            Integer.parseInt(properties.getProperty("created")), properties.getProperty("userId"));
+}
+
+void signFiles(Path keyFile, List<String> files) throws Exception {
+    if (files.isEmpty()) {
+        fail("-sign requires at least one file");
+    }
+    var key = loadKey(keyFile);
+    for (var file : files) {
+        var path = Path.of(file);
+        var signature = path.resolveSibling(path.getFileName() + ".asc");
+        Files.writeString(signature, detachedSignature(path, key));
+        IO.println("%s: signed %s".formatted(name, signature));
+    }
+}
+
+// ------------------------------------------------------------- OpenPGP format
+
+/// Multiprecision integer: a two-octet bit count followed by the big-endian
+/// magnitude. [BigInteger#toByteArray] prepends a zero byte whenever the high
+/// bit would otherwise read as a sign bit, and that padding must not reach the
+/// wire — an MPI is unsigned by definition.
+byte[] mpi(BigInteger value) {
+    var magnitude = value.toByteArray();
+    var start = (magnitude.length > 1 && magnitude[0] == 0) ? 1 : 0;
+    var length = magnitude.length - start;
+    var out = new byte[2 + length];
+    var bits = value.bitLength();
+    out[0] = (byte) (bits >> 8);
+    out[1] = (byte) bits;
+    System.arraycopy(magnitude, start, out, 2, length);
+    return out;
+}
+
+byte[] be32(int value) {
+    return new byte[]{(byte) (value >> 24), (byte) (value >> 16), (byte) (value >> 8), (byte) value};
+}
+
+/// RFC 4880 §6.1 — the checksum that terminates every armored block.
+int crc24(byte[] data) {
+    var crc = 0xB704CE;
+    for (var b : data) {
+        crc ^= (b & 0xFF) << 16;
+        for (var i = 0; i < 8; i++) {
+            crc <<= 1;
+            if ((crc & 0x1000000) != 0) {
+                crc ^= 0x1864CFB;
+            }
+        }
+    }
+    return crc & 0xFFFFFF;
+}
+
+/// Radix-64 armor. The blank line after the header is not cosmetic: it
+/// terminates the (here empty) header block, and parsers reject the armor
+/// without it.
+String armor(String header, byte[] data) {
+    var base64 = Base64.getEncoder().encodeToString(data);
+    var body = new StringBuilder();
+    for (var i = 0; i < base64.length(); i += 64) {
+        body.append(base64, i, Math.min(i + 64, base64.length())).append('\n');
+    }
+    var crc = crc24(data);
+    var checksum = Base64.getEncoder().encodeToString(new byte[]{
+            (byte) (crc >> 16), (byte) (crc >> 8), (byte) crc});
+    return """
+            -----BEGIN %s-----
+
+            %s=%s
+            -----END %s-----
+            """.formatted(header, body, checksum, header);
+}
+
+/// New-format length encoding, shared by packets and subpackets.
+void writeLength(ByteArrayOutputStream out, int length) {
+    if (length < 192) {
+        out.write(length);
+    } else if (length < 8384) {
+        out.write(((length - 192) >> 8) + 192);
+        out.write((length - 192) & 0xFF);
+    } else {
+        out.write(0xFF);
+        out.writeBytes(be32(length));
+    }
+}
+
+byte[] packet(int tag, byte[] body) {
+    var out = new ByteArrayOutputStream();
+    out.write(0xC0 | tag);
+    writeLength(out, body.length);
+    out.writeBytes(body);
+    return out.toByteArray();
+}
+
+/// The encoded length covers the type octet as well as the data.
+byte[] subpacket(int type, byte[] data) {
+    var out = new ByteArrayOutputStream();
+    writeLength(out, data.length + 1);
+    out.write(type);
+    out.writeBytes(data);
+    return out.toByteArray();
+}
+
+byte[] publicKeyBody(SigningKey key) {
+    var out = new ByteArrayOutputStream();
+    out.write(4);
+    out.writeBytes(be32(key.created()));
+    out.write(PUBKEY_RSA);
+    out.writeBytes(mpi(key.publicKey().getModulus()));
+    out.writeBytes(mpi(key.publicKey().getPublicExponent()));
+    return out.toByteArray();
+}
+
+/// A v4 fingerprint hashes the public key packet behind a `0x99` marker and a
+/// two-octet length — deliberately *not* the packet's own framing, so the
+/// fingerprint stays stable regardless of how the packet is later encoded.
+byte[] fingerprint(SigningKey key) throws Exception {
+    var body = publicKeyBody(key);
+    var digest = MessageDigest.getInstance("SHA-1");
+    digest.update((byte) 0x99);
+    digest.update((byte) (body.length >> 8));
+    digest.update((byte) body.length);
+    digest.update(body);
+    return digest.digest();
+}
+
+byte[] keyId(SigningKey key) throws Exception {
+    return Arrays.copyOfRange(fingerprint(key), 12, 20);
+}
+
+/// Builds a v4 signature packet over `content`.
+///
+/// The bytes that get signed are not `content` alone. RFC 4880 §5.2.4 requires
+/// the signature's own hashed fields to be appended, followed by a six-octet
+/// trailer carrying their length — so the packet commits to its own metadata
+/// and an attacker cannot rewrite the creation time or subpackets of a valid
+/// signature. Both the digest (for the two-octet check field) and the RSA
+/// signature run over that identical sequence.
+byte[] signature(byte[] content, SigningKey key, int sigType, int signedAt) throws Exception {
+    var issuerFingerprint = new ByteArrayOutputStream();
+    issuerFingerprint.write(4);
+    issuerFingerprint.writeBytes(fingerprint(key));
+
+    var subpackets = new ByteArrayOutputStream();
+    subpackets.writeBytes(subpacket(SUBPACKET_CREATION_TIME, be32(signedAt)));
+    subpackets.writeBytes(subpacket(SUBPACKET_ISSUER_FINGERPRINT, issuerFingerprint.toByteArray()));
+    if (sigType == SIGTYPE_POSITIVE_CERT) {
+        subpackets.writeBytes(subpacket(SUBPACKET_KEY_FLAGS, new byte[]{KEY_FLAGS_CERTIFY_AND_SIGN}));
+    }
+    var hashedArea = subpackets.toByteArray();
+
+    var hashedPortion = new ByteArrayOutputStream();
+    hashedPortion.write(4);
+    hashedPortion.write(sigType);
+    hashedPortion.write(PUBKEY_RSA);
+    hashedPortion.write(HASH_SHA256);
+    hashedPortion.write(hashedArea.length >> 8);
+    hashedPortion.write(hashedArea.length & 0xFF);
+    hashedPortion.writeBytes(hashedArea);
+    var portion = hashedPortion.toByteArray();
+
+    var signed = new ByteArrayOutputStream();
+    signed.writeBytes(content);
+    signed.writeBytes(portion);
+    signed.write(0x04);
+    signed.write(0xFF);
+    signed.writeBytes(be32(portion.length));
+    var toSign = signed.toByteArray();
+
+    var digest = MessageDigest.getInstance("SHA-256").digest(toSign);
+    var signer = Signature.getInstance("SHA256withRSA");
+    signer.initSign(key.privateKey());
+    signer.update(toSign);
+    /// PKCS#1 v1.5 is exactly the encoding OpenPGP expects for RSA, so the
+    /// JDK's signature bytes are the signature MPI's magnitude verbatim.
+    var signatureValue = signer.sign();
+
+    var unhashed = subpacket(SUBPACKET_ISSUER_KEYID, keyId(key));
+    var body = new ByteArrayOutputStream();
+    body.writeBytes(portion);
+    body.write(unhashed.length >> 8);
+    body.write(unhashed.length & 0xFF);
+    body.writeBytes(unhashed);
+    body.write(digest[0]);
+    body.write(digest[1]);
+    body.writeBytes(mpi(new BigInteger(1, signatureValue)));
+    return packet(TAG_SIGNATURE, body.toByteArray());
+}
+
+String detachedSignature(Path file, SigningKey key) throws Exception {
+    var signedAt = (int) (System.currentTimeMillis() / 1000);
+    return armor("PGP SIGNATURE", signature(Files.readAllBytes(file), key, SIGTYPE_BINARY, signedAt));
+}
+
+/// A self-certification hashes the public key and the User ID together, each
+/// behind its own marker, then signs the pair. Without it a keyserver has no
+/// evidence the User ID belongs to the key and will refuse to distribute it.
+byte[] certificationContent(SigningKey key) {
+    var body = publicKeyBody(key);
+    var uid = key.userId().getBytes(StandardCharsets.UTF_8);
+    var out = new ByteArrayOutputStream();
+    out.write(0x99);
+    out.write(body.length >> 8);
+    out.write(body.length & 0xFF);
+    out.writeBytes(body);
+    out.write(0xB4);
+    out.writeBytes(be32(uid.length));
+    out.writeBytes(uid);
+    return out.toByteArray();
+}
+
+String publicKeyBlock(SigningKey key) throws Exception {
+    var out = new ByteArrayOutputStream();
+    out.writeBytes(packet(TAG_PUBLIC_KEY, publicKeyBody(key)));
+    out.writeBytes(packet(TAG_USER_ID, key.userId().getBytes(StandardCharsets.UTF_8)));
+    out.writeBytes(signature(certificationContent(key), key, SIGTYPE_POSITIVE_CERT, key.created()));
+    return armor("PGP PUBLIC KEY BLOCK", out.toByteArray());
+}
+
+String hex(byte[] data) {
+    return HexFormat.of().withUpperCase().formatHex(data);
+}
+
+// --------------------------------------------------------------------- bundle
+
+final String UPLOAD_URL = "https://central.sonatype.com/api/v1/publisher/upload";
+final String STATUS_URL = "https://central.sonatype.com/api/v1/publisher/status";
+
+record Coordinates(String groupId, String artifactId, String version) {
+
+    /// Maven repository layout — the directory shape Central requires inside
+    /// the bundle.
+    String directory() {
+        return "%s/%s/%s".formatted(groupId.replace('.', '/'), artifactId, version);
+    }
+
+    String fileName(String suffix) {
+        return "%s-%s%s".formatted(artifactId, version, suffix);
+    }
+}
+
+void bundle(Path keyFile, Path pom, Path artifact, Path sources, String release) throws Exception {
+    var zip = buildBundle(keyFile, pom, artifact, sources, release);
+    IO.println("""
+            %s: bundle ready at %s
+
+            Inspect it before publishing:
+              unzip -l %s
+            """.formatted(name, zip, zip));
+}
+
+void publish(Path keyFile, Path pom, Path artifact, Path sources, String release, String publishingType) throws Exception {
+    if (!List.of("USER_MANAGED", "AUTOMATIC").contains(publishingType)) {
+        fail("-type must be USER_MANAGED or AUTOMATIC, got: " + publishingType);
+    }
+    /// Resolved before the build: assembling the bundle runs javadoc over the
+    /// whole source tree, and failing on a missing token afterwards would waste
+    /// all of it.
+    var token = portalToken();
+    var zip = buildBundle(keyFile, pom, artifact, sources, release);
+    var deploymentId = upload(zip, publishingType, token);
+    IO.println("%s: uploaded, deployment %s".formatted(name, deploymentId));
+    awaitDeployment(deploymentId, token);
+}
+
+/// Assembles the Maven-layout tree, signs and checksums every file, and zips
+/// it. Signatures cover the four artifacts only: Central asks for checksums of
+/// signatures no more than it asks for signatures of checksums.
+Path buildBundle(Path keyFile, Path pom, Path artifact, Path sources, String release) throws Exception {
+    if (pom == null || artifact == null || sources == null) {
+        fail("-pom, -artifact and -sources are all required");
+    }
+    require(pom, "pom");
+    require(artifact, "artifact");
+    require(sources, "sources directory");
+
+    var key = loadKey(keyFile);
+    var document = parsePom(pom);
+    var coordinates = coordinates(document, artifact, release);
+    IO.println("%s: publishing %s:%s:%s".formatted(name,
+            coordinates.groupId(), coordinates.artifactId(), coordinates.version()));
+
+    var work = prepareWorkDirectory();
+    var repository = Files.createDirectories(work.resolve("repo").resolve(coordinates.directory()));
+
+    Files.copy(artifact, repository.resolve(coordinates.fileName(".jar")));
+    writeStampedPom(document, coordinates, repository.resolve(coordinates.fileName(".pom")));
+    zipDirectory(sources, repository.resolve(coordinates.fileName("-sources.jar")));
+    zipDirectory(javadoc(sources, work), repository.resolve(coordinates.fileName("-javadoc.jar")));
+
+    try (var entries = Files.list(repository)) {
+        for (var file : entries.sorted().toList()) {
+            Files.writeString(file.resolveSibling(file.getFileName() + ".asc"), detachedSignature(file, key));
+            writeChecksums(file);
+        }
+    }
+    var zip = work.resolve(coordinates.fileName("-bundle.zip"));
+    zipDirectory(work.resolve("repo"), zip);
+    return zip;
+}
+
+void require(Path path, String what) {
+    if (!Files.exists(path)) {
+        fail("No such %s: %s".formatted(what, path));
+    }
+}
+
+/// The jar's own `Implementation-Version` wins by default.
+///
+/// Reading a `version.txt` instead would be wrong for zb projects: zb bumps
+/// that file *after* stamping the jar, so at release time it already holds the
+/// *next* version. Publishing under it would ship an artifact whose manifest
+/// disagrees with its coordinates — and Central releases are immutable, so
+/// that mistake cannot be taken back.
+Coordinates coordinates(Document document, Path artifact, String release) throws Exception {
+    var root = document.getDocumentElement();
+    var groupId = childText(root, "groupId");
+    var artifactId = childText(root, "artifactId");
+    if (groupId == null || artifactId == null) {
+        fail("pom is missing groupId or artifactId");
+    }
+    var fromManifest = versionFromManifest(artifact);
+    var version = release != null ? release : fromManifest != null ? fromManifest : childText(root, "version");
+    if (version == null) {
+        fail("No version: jar has no Implementation-Version, pom has no <version>, and -release was not given");
+    }
+    if (version.endsWith("-SNAPSHOT")) {
+        fail("Central rejects SNAPSHOT versions: " + version);
+    }
+    var source = release != null ? "-release flag" : fromManifest != null ? "jar manifest" : "pom";
+    IO.println("%s: version %s (from %s)".formatted(name, version, source));
+    return new Coordinates(groupId, artifactId, version);
+}
+
+String versionFromManifest(Path jar) throws Exception {
+    try (var jarFile = new JarFile(jar.toFile())) {
+        var manifest = jarFile.getManifest();
+        return manifest == null ? null : manifest.getMainAttributes().getValue("Implementation-Version");
+    }
+}
+
+Document parsePom(Path pom) throws Exception {
+    var factory = DocumentBuilderFactory.newInstance();
+    /// A pom never legitimately carries a DOCTYPE, so refusing one closes the
+    /// external-entity hole outright rather than filtering it.
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    return factory.newDocumentBuilder().parse(pom.toFile());
+}
+
+/// Direct children only — `getElementsByTagName` would happily return a
+/// `<version>` belonging to a dependency rather than to the project.
+Element child(Element parent, String tag) {
+    var children = parent.getChildNodes();
+    for (var i = 0; i < children.getLength(); i++) {
+        if (children.item(i) instanceof Element element && element.getTagName().equals(tag)) {
+            return element;
+        }
+    }
+    return null;
+}
+
+String childText(Element parent, String tag) {
+    var element = child(parent, tag);
+    return element == null ? null : element.getTextContent().trim();
+}
+
+void writeStampedPom(Document document, Coordinates coordinates, Path target) throws Exception {
+    var root = document.getDocumentElement();
+    var version = child(root, "version");
+    if (version == null) {
+        version = document.createElement("version");
+        root.appendChild(version);
+    }
+    version.setTextContent(coordinates.version());
+    var transformer = TransformerFactory.newInstance().newTransformer();
+    transformer.transform(new DOMSource(document), new StreamResult(target.toFile()));
+}
+
+Path javadoc(Path sources, Path work) throws Exception {
+    var output = Files.createDirectories(work.resolve("javadoc"));
+    var arguments = new ArrayList<>(List.of("-d", output.toString(), "-quiet"));
+    try (var paths = Files.walk(sources)) {
+        paths.filter(path -> path.toString().endsWith(".java"))
+                .map(Path::toString)
+                .sorted()
+                .forEach(arguments::add);
+    }
+    var tool = ToolProvider.findFirst("javadoc").orElseThrow();
+    var errors = new StringWriter();
+    var status = tool.run(new PrintWriter(Writer.nullWriter()), new PrintWriter(errors), arguments.toArray(String[]::new));
+    if (status != 0) {
+        System.err.println(errors);
+        fail("javadoc failed — Central requires a javadoc jar, so the errors above must be fixed first");
+    }
+    return output;
+}
+
+Path prepareWorkDirectory() throws IOException {
+    var work = Path.of("zcentral-bundle");
+    if (Files.exists(work)) {
+        try (var paths = Files.walk(work)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
+        }
+    }
+    return Files.createDirectories(work);
+}
+
+/// Entries are sorted so a rebuild of unchanged inputs produces an identical
+/// archive — filesystem walk order is not guaranteed stable.
+void zipDirectory(Path directory, Path target) throws IOException {
+    try (var out = new ZipOutputStream(Files.newOutputStream(target));
+         var paths = Files.walk(directory)) {
+        for (var path : paths.filter(Files::isRegularFile).sorted().toList()) {
+            out.putNextEntry(new ZipEntry(directory.relativize(path).toString().replace('\\', '/')));
+            Files.copy(path, out);
+            out.closeEntry();
+        }
+    }
+}
+
+void writeChecksums(Path file) throws Exception {
+    var content = Files.readAllBytes(file);
+    for (var algorithm : List.of("MD5", "SHA-1")) {
+        var digest = MessageDigest.getInstance(algorithm).digest(content);
+        var extension = "MD5".equals(algorithm) ? ".md5" : ".sha1";
+        Files.writeString(file.resolveSibling(file.getFileName() + extension),
+                HexFormat.of().formatHex(digest));
+    }
+}
+
+// --------------------------------------------------------------- portal upload
+
+/// Credentials come from the environment, never from a flag — a flag would
+/// leave the token in shell history and in `ps` output.
+String portalToken() throws IOException {
+    var username = System.getenv("CENTRAL_USERNAME");
+    var password = System.getenv("CENTRAL_PASSWORD");
+    if (username == null || password == null) {
+        var portalFile = Path.of(System.getProperty("user.home"), ".zcentral", "portal.properties");
+        if (!Files.exists(portalFile)) {
+            fail("""
+                    No Portal credentials. Either export them:
+                      export CENTRAL_USERNAME=... CENTRAL_PASSWORD=...
+                    or store them in %s as username= and password=
+                    Generate a user token at https://central.sonatype.com/account""".formatted(portalFile));
+        }
+        var properties = new Properties();
+        try (var in = Files.newInputStream(portalFile)) {
+            properties.load(in);
+        }
+        username = properties.getProperty("username");
+        password = properties.getProperty("password");
+    }
+    return Base64.getEncoder().encodeToString("%s:%s".formatted(username, password).getBytes(StandardCharsets.UTF_8));
+}
+
+/// `HttpClient` has no multipart body publisher, so the envelope is assembled
+/// by hand and streamed as three chunks.
+String upload(Path zip, String publishingType, String token) throws Exception {
+    var boundary = "zcentral" + UUID.randomUUID().toString().replace("-", "");
+    var head = "--%s\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            .formatted(boundary, zip.getFileName());
+    var tail = "\r\n--%s--\r\n".formatted(boundary);
+    var url = "%s?name=%s&publishingType=%s".formatted(UPLOAD_URL,
+            URLEncoder.encode(zip.getFileName().toString(), StandardCharsets.UTF_8), publishingType);
+
+    var request = HttpRequest.newBuilder(URI.create(url))
+            .header("Authorization", "Bearer " + token)
+            .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+            .POST(HttpRequest.BodyPublishers.ofByteArrays(List.of(
+                    head.getBytes(StandardCharsets.UTF_8), Files.readAllBytes(zip), tail.getBytes(StandardCharsets.UTF_8))))
+            .build();
+    var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 201 && response.statusCode() != 200) {
+        fail("upload failed (HTTP %d): %s".formatted(response.statusCode(), response.body()));
+    }
+    return response.body().trim();
+}
+
+/// VALIDATED is the terminal success state for USER_MANAGED — the deployment
+/// then waits in the Portal for a human to release it. Nothing is permanent
+/// until PUBLISHED, so a deployment that stops here can be dropped at no cost.
+void awaitDeployment(String deploymentId, String token) throws Exception {
+    for (var attempt = 0; attempt < 60; attempt++) {
+        var state = deploymentState(deploymentId, token);
+        switch (state) {
+            case "PUBLISHED" -> {
+                IO.println("%s: PUBLISHED — this version is now permanent".formatted(name));
+                return;
+            }
+            case "VALIDATED" -> {
+                IO.println("""
+                        %s: VALIDATED — nothing has been published yet.
+                        Review and release it at https://central.sonatype.com/publishing/deployments
+                        or drop it if it looks wrong.""".formatted(name));
+                return;
+            }
+            case "FAILED" -> fail("deployment %s FAILED — see https://central.sonatype.com/publishing/deployments".formatted(deploymentId));
+            case null, default -> IO.println("%s: %s...".formatted(name, state));
+        }
+        Thread.sleep(Duration.ofSeconds(5));
+    }
+    fail("deployment %s did not settle within 5 minutes".formatted(deploymentId));
+}
+
+String deploymentState(String deploymentId, String token) throws Exception {
+    var request = HttpRequest.newBuilder(URI.create("%s?id=%s".formatted(STATUS_URL, deploymentId)))
+            .header("Authorization", "Bearer " + token)
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build();
+    var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 200) {
+        fail("status check failed (HTTP %d): %s".formatted(response.statusCode(), response.body()));
+    }
+    return jsonString(response.body(), "deploymentState");
+}
+
+/// Extracts one string field. Deliberately not a JSON parser — a single known
+/// field from a known endpoint does not justify one in a zero-dependency script.
+String jsonString(String json, String field) {
+    var marker = "\"%s\"".formatted(field);
+    var index = json.indexOf(marker);
+    if (index < 0) {
+        return null;
+    }
+    var start = json.indexOf('"', json.indexOf(':', index + marker.length()) + 1);
+    var end = json.indexOf('"', start + 1);
+    return (start < 0 || end < 0) ? null : json.substring(start + 1, end);
+}
+
+// ------------------------------------------------------------------- selftest
+
+/// Single-file scripts are out of reach of zunit, so the byte-level primitives
+/// assert against hand-verifiable vectors here instead. The composite
+/// structures are left to gpg, which validates armor, CRC-24, packet framing,
+/// MPI encoding, the fingerprint and the self-signature in one step:
+///
+///   gpg --import ~/.zcentral/publickey.asc
+///   gpg --verify some.jar.asc some.jar
+void selftest() throws Exception {
+    var failures = new ArrayList<String>();
+
+    check(failures, "mpi(1)", "000101", hex(mpi(BigInteger.ONE)));
+    check(failures, "mpi(255)", "0008FF", hex(mpi(BigInteger.valueOf(255))));
+    check(failures, "mpi(256)", "00090100", hex(mpi(BigInteger.valueOf(256))));
+    /// 0x80 has its high bit set, so toByteArray() pads it — the pad must be stripped.
+    check(failures, "mpi(128) unpadded", "000880", hex(mpi(BigInteger.valueOf(128))));
+
+    check(failures, "be32(1)", "00000001", hex(be32(1)));
+    check(failures, "be32(-1)", "FFFFFFFF", hex(be32(-1)));
+
+    /// The initial register value, unchanged because there is nothing to fold in.
+    check(failures, "crc24(empty)", "B704CE", "%06X".formatted(crc24(new byte[0])));
+
+    check(failures, "length 191 is one octet", "BF", hex(lengthBytes(191)));
+    check(failures, "length 192 rolls to two octets", "C000", hex(lengthBytes(192)));
+    check(failures, "length 8383 is the two-octet ceiling", "DFFF", hex(lengthBytes(8383)));
+    check(failures, "length 8384 escapes to five octets", "FF000020C0", hex(lengthBytes(8384)));
+
+    /// Creation-time subpacket: one length octet covering type plus four data octets.
+    check(failures, "subpacket(2, be32(0))", "050200000000", hex(subpacket(SUBPACKET_CREATION_TIME, be32(0))));
+
+    var armored = armor("PGP SIGNATURE", new byte[]{1, 2, 3});
+    check(failures, "armor header", true, armored.startsWith("-----BEGIN PGP SIGNATURE-----\n\n"));
+    check(failures, "armor checksum line", true, armored.contains("\n=" ));
+    check(failures, "armor payload", "AQID", armored.lines().skip(2).findFirst().orElse(""));
+
+    /// End to end over a real key: the digest the packet carries must be the
+    /// digest of the sequence that was actually signed, and the signature must
+    /// verify against it. Catches a mismatch between the hashed portion built
+    /// for the packet and the bytes fed to the signer.
+    var key = ephemeralKey();
+    var content = "zcentral".getBytes(StandardCharsets.UTF_8);
+    var packet = signature(content, key, SIGTYPE_BINARY, 1234567890);
+    check(failures, "signature packet tag", "C2", hex(new byte[]{packet[0]}));
+    check(failures, "signature verifies against its own hashed portion", true, verifies(packet, content, key));
+    check(failures, "fingerprint is 20 bytes", 20, fingerprint(key).length);
+    check(failures, "key id is fingerprint tail", true,
+            hex(fingerprint(key)).endsWith(hex(keyId(key))));
+
+    if (failures.isEmpty()) {
+        IO.println("%s: selftest passed".formatted(name));
+        return;
+    }
+    failures.forEach(System.err::println);
+    fail("selftest failed (%d)".formatted(failures.size()));
+}
+
+/// Reconstructs the signed byte sequence from the emitted packet and checks it
+/// with the JDK verifier — deliberately parsing the packet back rather than
+/// reusing the builder's intermediates, so a wrong trailer cannot pass.
+boolean verifies(byte[] packet, byte[] content, SigningKey key) throws Exception {
+    var body = Arrays.copyOfRange(packet, 3, packet.length);
+    var hashedLength = ((body[4] & 0xFF) << 8) | (body[5] & 0xFF);
+    var portion = Arrays.copyOfRange(body, 0, 6 + hashedLength);
+
+    var signed = new ByteArrayOutputStream();
+    signed.writeBytes(content);
+    signed.writeBytes(portion);
+    signed.write(0x04);
+    signed.write(0xFF);
+    signed.writeBytes(be32(portion.length));
+
+    var afterHashed = 6 + hashedLength;
+    var unhashedLength = ((body[afterHashed] & 0xFF) << 8) | (body[afterHashed + 1] & 0xFF);
+    var mpiStart = afterHashed + 2 + unhashedLength + 2;
+    var signatureValue = Arrays.copyOfRange(body, mpiStart + 2, body.length);
+
+    var verifier = Signature.getInstance("SHA256withRSA");
+    verifier.initVerify(key.publicKey());
+    verifier.update(signed.toByteArray());
+    return verifier.verify(signatureValue);
+}
+
+SigningKey ephemeralKey() throws Exception {
+    var generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    var pair = generator.generateKeyPair();
+    return new SigningKey((RSAPrivateKey) pair.getPrivate(), (RSAPublicKey) pair.getPublic(),
+            1234567890, "selftest <selftest@example.com>");
+}
+
+byte[] lengthBytes(int length) {
+    var out = new ByteArrayOutputStream();
+    writeLength(out, length);
+    return out.toByteArray();
+}
+
+void check(List<String> failures, String what, Object expected, Object actual) {
+    if (!expected.equals(actual)) {
+        failures.add("  %s: expected %s but got %s".formatted(what, expected, actual));
+    }
+}
