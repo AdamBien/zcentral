@@ -8,8 +8,9 @@ import module java.net.http;
 /// `pom.xml` to maintain: Central requires one, so it is generated from `.zb`.
 /// gpg signs with the key imported by `actions/setup-java`.
 String name = MethodHandles.lookup().lookupClass().getName();
-String version = "2027-01-01.1";
+String version = "2027-01-01.2";
 
+/// [Publisher API](https://central.sonatype.org/publish/publish-portal-api/)
 String PORTAL = "https://central.sonatype.com/api/v1/publisher";
 String DEPLOYMENTS = "https://central.sonatype.com/publishing/deployments";
 String DISCOVERED = "<discovered by zb>";
@@ -26,6 +27,8 @@ void publish() throws Exception {
     }
 }
 
+/// Contents: [requirements](https://central.sonatype.org/publish/requirements/),
+/// directories: [repository layout](https://maven.apache.org/repository/layout.html).
 Path bundle() throws Exception {
     var project = project();
     IO.println("%s: bundling %s:%s:%s".formatted(name, project.groupId(), project.artifactId(), project.version()));
@@ -128,7 +131,8 @@ Path javadoc(Path sources) throws IOException {
     return output;
 }
 
-/// The passphrase goes through stdin, because arguments are visible in `ps`.
+/// [PGP signatures](https://central.sonatype.org/publish/requirements/gpg/) for Central. The passphrase
+/// goes through stdin, because arguments are visible in `ps`.
 void sign(Path file) throws Exception {
     var passphrase = environment("GPG_PASSPHRASE");
     var gpg = new ProcessBuilder("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
@@ -172,7 +176,8 @@ void deleteRecursively(Path directory) throws IOException {
 
 // --------------------------------------------------------------------- portal
 
-/// `HttpClient` has no multipart support, so the envelope is written by hand.
+/// `HttpClient` has no multipart support, so the envelope is written by hand, see
+/// [RFC 7578](https://www.rfc-editor.org/rfc/rfc7578.html).
 String upload(HttpClient client, Path bundle, String token) throws Exception {
     var boundary = "zcentral" + UUID.randomUUID();
     var head = "--%s\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -232,6 +237,7 @@ record Project(String groupId, String artifactId, String version, String descrip
         return "%s-%s%s".formatted(artifactId, version, suffix);
     }
 
+    /// [Metadata required by Central](https://central.sonatype.org/publish/requirements/#required-pom-metadata)
     String pom() {
         return """
                 <?xml version="1.0" encoding="UTF-8"?>
