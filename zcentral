@@ -10,7 +10,7 @@ import module java.net.http;
 interface Boundary {
 
     String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
-    String VERSION = "2027-01-01.3";
+    String VERSION = "2027-01-01.4";
 
     static void run(List<String> arguments) throws Exception {
         IO.println("%s %s".formatted(NAME, VERSION));
@@ -28,20 +28,20 @@ interface Boundary {
     }
 
     static void publish() throws Exception {
-        var authorization = Control.portalAuthorization();
-        var bundle = bundle();
+        var authorization = Control.Portal.authorization();
+        var archive = bundle();
         try (var client = HttpClient.newHttpClient()) {
-            var deploymentId = Control.upload(client, bundle, authorization);
+            var deploymentId = Control.Portal.upload(client, archive, authorization);
             IO.println("%s: uploaded, deployment %s".formatted(NAME, deploymentId));
-            Control.awaitValidation(client, deploymentId, authorization);
+            Control.Portal.awaitValidation(client, deploymentId, authorization);
         }
-        IO.println("%s: VALIDATED, release it at %s".formatted(NAME, Control.DEPLOYMENTS));
+        IO.println("%s: VALIDATED, release it at %s".formatted(NAME, Control.Portal.DEPLOYMENTS));
     }
 
     static Path bundle() throws Exception {
-        var project = Control.project();
+        var project = Control.ZbProject.read();
         IO.println("%s: bundling %s".formatted(NAME, project.coordinates()));
-        return Control.bundle(project);
+        return Control.Bundle.create(project);
     }
 
     static void help() {
@@ -60,201 +60,225 @@ interface Boundary {
 
 interface Control {
 
-    /// [Publisher API](https://central.sonatype.org/publish/publish-portal-api/)
-    String PORTAL = "https://central.sonatype.com/api/v1/publisher";
-    String DEPLOYMENTS = "https://central.sonatype.com/publishing/deployments";
-    Duration VALIDATION_TIMEOUT = Duration.ofMinutes(5);
-    Duration POLLING_INTERVAL = Duration.ofSeconds(5);
-    String DISCOVERED = "<discovered by zb>";
-    Path WORK = Path.of("zcentral-bundle");
+    interface Bundle {
 
-    /// Contents: [requirements](https://central.sonatype.org/publish/requirements/),
-    /// directories: [repository layout](https://maven.apache.org/repository/layout.html).
-    static Path bundle(Entity.Project project) throws Exception {
-        deleteRecursively(WORK);
-        var target = Files.createDirectories(WORK.resolve("repo", project.directory()));
-        Files.copy(project.jar(), target.resolve(project.fileName(".jar")));
-        Files.writeString(target.resolve(project.fileName(".pom")), project.pom());
-        zip(project.sources(), target.resolve(project.fileName("-sources.jar")));
-        zip(javadoc(project.sources()), target.resolve(project.fileName("-javadoc.jar")));
-        try (var files = Files.list(target)) {
-            for (var file : files.toList()) {
+        Path WORK = Path.of("zcentral-bundle");
+        Path REPOSITORY = WORK.resolve("repo");
+
+        /// Contents: [requirements](https://central.sonatype.org/publish/requirements/),
+        /// directories: [repository layout](https://maven.apache.org/repository/layout.html).
+        static Path create(Entity.Project project) throws Exception {
+            for (var file : assemble(project)) {
                 sign(file);
-                writeChecksum(file, "MD5", ".md5");
-                writeChecksum(file, "SHA-1", ".sha1");
+                writeChecksums(file);
+            }
+            return pack(project);
+        }
+
+        static List<Path> assemble(Entity.Project project) throws IOException {
+            deleteRecursively(WORK);
+            var directory = Files.createDirectories(REPOSITORY.resolve(project.directory()));
+            return List.of(
+                    Files.copy(project.jar(), directory.resolve(project.fileName(".jar"))),
+                    Files.writeString(directory.resolve(project.fileName(".pom")), project.pom()),
+                    zip(project.sources(), directory.resolve(project.fileName("-sources.jar"))),
+                    zip(javadoc(project.sources()), directory.resolve(project.fileName("-javadoc.jar"))));
+        }
+
+        static Path pack(Entity.Project project) throws IOException {
+            return zip(REPOSITORY, WORK.resolve(project.fileName("-bundle.zip")));
+        }
+
+        static Path javadoc(Path sources) throws IOException {
+            var output = WORK.resolve("javadoc");
+            try (var paths = Files.walk(sources)) {
+                var files = paths.map(Path::toString).filter(path -> path.endsWith(".java"));
+                var arguments = Stream.concat(Stream.of("-quiet", "-Xdoclint:all,-missing", "-d", output.toString()), files)
+                        .toArray(String[]::new);
+                if (ToolProvider.findFirst("javadoc").orElseThrow().run(System.out, System.err, arguments) != 0) {
+                    throw new IllegalStateException("javadoc failed");
+                }
+            }
+            return output;
+        }
+
+        /// [PGP signatures](https://central.sonatype.org/publish/requirements/gpg/) for Central.
+        /// The passphrase goes through stdin, because arguments are visible in `ps`.
+        static void sign(Path file) throws Exception {
+            var passphrase = requiredVariable("GPG_PASSPHRASE");
+            var gpg = new ProcessBuilder("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                    "--armor", "--detach-sign", file.toString())
+                    .redirectOutput(ProcessBuilder.Redirect.INHERIT)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .start();
+            try (var stdin = gpg.outputWriter()) {
+                stdin.write(passphrase);
+            }
+            if (gpg.waitFor() != 0) {
+                throw new IllegalStateException("gpg could not sign %s".formatted(file));
             }
         }
-        var bundle = WORK.resolve(project.fileName("-bundle.zip"));
-        zip(WORK.resolve("repo"), bundle);
-        return bundle;
-    }
 
-    /// `HttpClient` has no multipart support, so the envelope is written by hand, see
-    /// [RFC 7578](https://www.rfc-editor.org/rfc/rfc7578.html).
-    static String upload(HttpClient client, Path bundle, String authorization) throws Exception {
-        var boundary = "zcentral" + UUID.randomUUID();
-        var head = "--%s\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-                .formatted(boundary, bundle.getFileName());
-        var tail = "\r\n--%s--\r\n".formatted(boundary);
-        var uri = URI.create("%s/upload?publishingType=USER_MANAGED&name=%s".formatted(PORTAL, bundle.getFileName()));
-        var request = HttpRequest.newBuilder(uri)
-                .header("Authorization", authorization)
-                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                .POST(HttpRequest.BodyPublishers.concat(
-                        HttpRequest.BodyPublishers.ofString(head),
-                        HttpRequest.BodyPublishers.ofFile(bundle),
-                        HttpRequest.BodyPublishers.ofString(tail)))
-                .build();
-        return send(client, request).strip();
-    }
+        static void writeChecksums(Path file) throws Exception {
+            writeChecksum(file, "MD5", ".md5");
+            writeChecksum(file, "SHA-1", ".sha1");
+        }
 
-    /// VALIDATED is the goal: nothing is permanent until a human releases the
-    /// deployment in the Portal.
-    static void awaitValidation(HttpClient client, String deploymentId, String authorization) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("%s/status?id=%s".formatted(PORTAL, deploymentId)))
-                .header("Authorization", authorization)
-                .POST(HttpRequest.BodyPublishers.noBody())
-                .build();
-        for (var attempt = 0; attempt < VALIDATION_TIMEOUT.dividedBy(POLLING_INTERVAL); attempt++) {
-            var status = send(client, request);
-            if (status.contains("\"VALIDATED\"")) {
+        static void writeChecksum(Path file, String algorithm, String extension) throws Exception {
+            var digest = MessageDigest.getInstance(algorithm).digest(Files.readAllBytes(file));
+            Files.writeString(Path.of(file + extension), HexFormat.of().formatHex(digest));
+        }
+
+        static Path zip(Path directory, Path target) throws IOException {
+            try (var out = new ZipOutputStream(Files.newOutputStream(target));
+                 var paths = Files.walk(directory)) {
+                for (var path : paths.filter(Files::isRegularFile).sorted().toList()) {
+                    out.putNextEntry(new ZipEntry(directory.relativize(path).toString()));
+                    Files.copy(path, out);
+                }
+            }
+            return target;
+        }
+
+        static void deleteRecursively(Path directory) throws IOException {
+            if (!Files.exists(directory)) {
                 return;
             }
-            if (status.contains("\"FAILED\"")) {
-                throw new IllegalStateException("deployment FAILED: %s".formatted(status));
+            try (var paths = Files.walk(directory)) {
+                for (var path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(path);
+                }
             }
-            Thread.sleep(POLLING_INTERVAL);
         }
-        throw new IllegalStateException("deployment %s did not settle within %d minutes, see %s"
-                .formatted(deploymentId, VALIDATION_TIMEOUT.toMinutes(), DEPLOYMENTS));
     }
 
-    static String send(HttpClient client, HttpRequest request) throws Exception {
-        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() / 100 != 2) {
-            throw new IllegalStateException("%s answered HTTP %d: %s"
-                    .formatted(request.uri().getPath(), response.statusCode(), response.body()));
+    /// [Publisher API](https://central.sonatype.org/publish/publish-portal-api/)
+    interface Portal {
+
+        String API = "https://central.sonatype.com/api/v1/publisher";
+        String DEPLOYMENTS = "https://central.sonatype.com/publishing/deployments";
+        Duration VALIDATION_TIMEOUT = Duration.ofMinutes(5);
+        Duration POLLING_INTERVAL = Duration.ofSeconds(5);
+
+        static String upload(HttpClient client, Path archive, String authorization) throws Exception {
+            var boundary = "zcentral" + UUID.randomUUID();
+            var uri = URI.create("%s/upload?publishingType=USER_MANAGED&name=%s".formatted(API, archive.getFileName()));
+            var request = HttpRequest.newBuilder(uri)
+                    .header("Authorization", authorization)
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(multipart(archive, boundary))
+                    .build();
+            return send(client, request).strip();
         }
-        return response.body();
-    }
 
-    static String portalAuthorization() {
-        var credentials = "%s:%s".formatted(environment("CENTRAL_USERNAME"), environment("CENTRAL_PASSWORD"));
-        return "Bearer " + Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
-    }
-
-    static Entity.Project project() throws IOException {
-        var zb = new Properties();
-        try (var reader = Files.newBufferedReader(existing(Path.of(".zb")))) {
-            zb.load(reader);
+        /// `HttpClient` has no multipart support, so the envelope is written by hand, see
+        /// [RFC 7578](https://www.rfc-editor.org/rfc/rfc7578.html).
+        static HttpRequest.BodyPublisher multipart(Path archive, String boundary) throws IOException {
+            var head = "--%s\r\nContent-Disposition: form-data; name=\"bundle\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                    .formatted(boundary, archive.getFileName());
+            var tail = "\r\n--%s--\r\n".formatted(boundary);
+            return HttpRequest.BodyPublishers.concat(
+                    HttpRequest.BodyPublishers.ofString(head),
+                    HttpRequest.BodyPublishers.ofFile(archive),
+                    HttpRequest.BodyPublishers.ofString(tail));
         }
-        var jarFileName = required(zb, "jar.file.name");
-        return new Entity.Project(
-                required(zb, "groupId"),
-                jarFileName.replaceFirst("\\.jar$", ""),
-                projectVersion(),
-                required(zb, "description"),
-                required(zb, "license.name"),
-                required(zb, "license.url"),
-                environment("GITHUB_REPOSITORY"),
-                existing(Path.of(zb.getProperty("jar.dir", "zbo/"), jarFileName)),
-                sources(zb));
-    }
 
-    static String projectVersion() throws IOException {
-        var version = Files.readString(existing(Path.of("version.txt"))).strip();
-        if (version.isEmpty() || version.endsWith("-SNAPSHOT")) {
-            throw new IllegalStateException("version.txt needs a release version, not '%s'".formatted(version));
+        /// VALIDATED is the goal: nothing is permanent until a human releases the
+        /// deployment in the Portal.
+        static void awaitValidation(HttpClient client, String deploymentId, String authorization) throws Exception {
+            var request = HttpRequest.newBuilder(URI.create("%s/status?id=%s".formatted(API, deploymentId)))
+                    .header("Authorization", authorization)
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build();
+            for (var attempt = 0; attempt < VALIDATION_TIMEOUT.dividedBy(POLLING_INTERVAL); attempt++) {
+                var status = send(client, request);
+                if (status.contains("\"VALIDATED\"")) {
+                    return;
+                }
+                if (status.contains("\"FAILED\"")) {
+                    throw new IllegalStateException("deployment FAILED: %s".formatted(status));
+                }
+                Thread.sleep(POLLING_INTERVAL);
+            }
+            throw new IllegalStateException("deployment %s did not settle within %d minutes, see %s"
+                    .formatted(deploymentId, VALIDATION_TIMEOUT.toMinutes(), DEPLOYMENTS));
         }
-        return version;
-    }
 
-    static Path sources(Properties zb) {
-        var configured = zb.getProperty("sources.dir", DISCOVERED);
-        if (!configured.equals(DISCOVERED)) {
-            return existing(Path.of(configured));
+        static String send(HttpClient client, HttpRequest request) throws Exception {
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() / 100 != 2) {
+                throw new IllegalStateException("%s answered HTTP %d: %s"
+                        .formatted(request.uri().getPath(), response.statusCode(), response.body()));
+            }
+            return response.body();
         }
-        var maven = Path.of("src/main/java");
-        return Files.isDirectory(maven) ? maven : existing(Path.of("src"));
-    }
 
-    static String required(Properties zb, String key) {
-        var value = zb.getProperty(key, "").strip();
-        if (value.isEmpty()) {
-            throw new IllegalStateException(".zb has no %s".formatted(key));
+        static String authorization() {
+            var credentials = "%s:%s".formatted(requiredVariable("CENTRAL_USERNAME"), requiredVariable("CENTRAL_PASSWORD"));
+            return "Bearer " + Base64.getEncoder().encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
         }
-        return value;
     }
 
-    static String environment(String variable) {
+    interface ZbProject {
+
+        String DISCOVERED = "<discovered by zb>";
+
+        static Entity.Project read() throws IOException {
+            var zb = new Properties();
+            try (var reader = Files.newBufferedReader(existingPath(Path.of(".zb")))) {
+                zb.load(reader);
+            }
+            var jarFileName = requiredProperty(zb, "jar.file.name");
+            return new Entity.Project(
+                    requiredProperty(zb, "groupId"),
+                    jarFileName.replaceFirst("\\.jar$", ""),
+                    version(),
+                    requiredProperty(zb, "description"),
+                    new Entity.License(requiredProperty(zb, "license.name"), requiredProperty(zb, "license.url")),
+                    requiredVariable("GITHUB_REPOSITORY"),
+                    existingPath(Path.of(zb.getProperty("jar.dir", "zbo/"), jarFileName)),
+                    sources(zb));
+        }
+
+        static String version() throws IOException {
+            var version = Files.readString(existingPath(Path.of("version.txt"))).strip();
+            if (version.isEmpty() || version.endsWith("-SNAPSHOT")) {
+                throw new IllegalStateException("version.txt needs a release version, not '%s'".formatted(version));
+            }
+            return version;
+        }
+
+        static Path sources(Properties zb) {
+            var configured = zb.getProperty("sources.dir", DISCOVERED);
+            if (!configured.equals(DISCOVERED)) {
+                return existingPath(Path.of(configured));
+            }
+            var maven = Path.of("src/main/java");
+            return Files.isDirectory(maven) ? maven : existingPath(Path.of("src"));
+        }
+
+        static String requiredProperty(Properties zb, String key) {
+            var value = zb.getProperty(key, "").strip();
+            if (value.isEmpty()) {
+                throw new IllegalStateException(".zb has no %s".formatted(key));
+            }
+            return value;
+        }
+
+        static Path existingPath(Path path) {
+            if (!Files.exists(path)) {
+                throw new IllegalStateException("%s is missing, run zb first in the project directory".formatted(path));
+            }
+            return path;
+        }
+    }
+
+    static String requiredVariable(String variable) {
         var value = System.getenv(variable);
         if (value == null || value.isBlank()) {
             throw new IllegalStateException("%s is not set".formatted(variable));
         }
         return value;
-    }
-
-    static Path existing(Path path) {
-        if (!Files.exists(path)) {
-            throw new IllegalStateException("%s is missing, run zb first in the project directory".formatted(path));
-        }
-        return path;
-    }
-
-    static Path javadoc(Path sources) throws IOException {
-        var output = WORK.resolve("javadoc");
-        try (var paths = Files.walk(sources)) {
-            var files = paths.map(Path::toString).filter(path -> path.endsWith(".java"));
-            var arguments = Stream.concat(Stream.of("-quiet", "-Xdoclint:all,-missing", "-d", output.toString()), files)
-                    .toArray(String[]::new);
-            if (ToolProvider.findFirst("javadoc").orElseThrow().run(System.out, System.err, arguments) != 0) {
-                throw new IllegalStateException("javadoc failed");
-            }
-        }
-        return output;
-    }
-
-    /// [PGP signatures](https://central.sonatype.org/publish/requirements/gpg/) for Central. The passphrase
-    /// goes through stdin, because arguments are visible in `ps`.
-    static void sign(Path file) throws Exception {
-        var passphrase = environment("GPG_PASSPHRASE");
-        var gpg = new ProcessBuilder("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
-                "--armor", "--detach-sign", file.toString())
-                .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                .redirectError(ProcessBuilder.Redirect.INHERIT)
-                .start();
-        try (var stdin = gpg.outputWriter()) {
-            stdin.write(passphrase);
-        }
-        if (gpg.waitFor() != 0) {
-            throw new IllegalStateException("gpg could not sign %s".formatted(file));
-        }
-    }
-
-    static void writeChecksum(Path file, String algorithm, String extension) throws Exception {
-        var digest = MessageDigest.getInstance(algorithm).digest(Files.readAllBytes(file));
-        Files.writeString(Path.of(file + extension), HexFormat.of().formatHex(digest));
-    }
-
-    static void zip(Path directory, Path target) throws IOException {
-        try (var out = new ZipOutputStream(Files.newOutputStream(target));
-             var paths = Files.walk(directory)) {
-            for (var path : paths.filter(Files::isRegularFile).sorted().toList()) {
-                out.putNextEntry(new ZipEntry(directory.relativize(path).toString()));
-                Files.copy(path, out);
-            }
-        }
-    }
-
-    static void deleteRecursively(Path directory) throws IOException {
-        if (!Files.exists(directory)) {
-            return;
-        }
-        try (var paths = Files.walk(directory)) {
-            for (var path : paths.sorted(Comparator.reverseOrder()).toList()) {
-                Files.delete(path);
-            }
-        }
     }
 }
 
@@ -279,8 +303,11 @@ interface Entity {
         }
     }
 
+    record License(String name, String url) {
+    }
+
     record Project(String groupId, String artifactId, String version, String description,
-                   String licenseName, String licenseUrl, String repository, Path jar, Path sources) {
+                   License license, String repository, Path jar, Path sources) {
 
         String coordinates() {
             return "%s:%s:%s".formatted(groupId, artifactId, version);
@@ -302,16 +329,16 @@ interface Entity {
                              xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                              xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
                         <modelVersion>4.0.0</modelVersion>
-                        <groupId>%1$s</groupId>
-                        <artifactId>%2$s</artifactId>
-                        <version>%3$s</version>
-                        <name>%2$s</name>
-                        <description>%4$s</description>
-                        <url>https://github.com/%7$s</url>
+                        <groupId>{groupId}</groupId>
+                        <artifactId>{artifactId}</artifactId>
+                        <version>{version}</version>
+                        <name>{artifactId}</name>
+                        <description>{description}</description>
+                        <url>https://github.com/{repository}</url>
                         <licenses>
                             <license>
-                                <name>%5$s</name>
-                                <url>%6$s</url>
+                                <name>{licenseName}</name>
+                                <url>{licenseUrl}</url>
                             </license>
                         </licenses>
                         <developers>
@@ -322,14 +349,20 @@ interface Entity {
                             </developer>
                         </developers>
                         <scm>
-                            <connection>scm:git:https://github.com/%7$s.git</connection>
-                            <developerConnection>scm:git:ssh://git@github.com/%7$s.git</developerConnection>
-                            <url>https://github.com/%7$s</url>
+                            <connection>scm:git:https://github.com/{repository}.git</connection>
+                            <developerConnection>scm:git:ssh://git@github.com/{repository}.git</developerConnection>
+                            <url>https://github.com/{repository}</url>
                         </scm>
                     </project>
-                    """.formatted(Stream.of(groupId, artifactId, version, description, licenseName, licenseUrl, repository)
-                    .map(Project::escaped)
-                    .toArray());
+                    """
+                    .replace("{groupId}", escaped(groupId))
+                    .replace("{artifactId}", escaped(artifactId))
+                    .replace("{version}", escaped(version))
+                    .replace("{licenseName}", escaped(license.name()))
+                    .replace("{licenseUrl}", escaped(license.url()))
+                    .replace("{repository}", escaped(repository))
+                    // last, because free text may contain a placeholder
+                    .replace("{description}", escaped(description));
         }
 
         static String escaped(String text) {
